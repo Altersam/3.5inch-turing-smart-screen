@@ -9,9 +9,10 @@ import (
 )
 
 const (
-	serialChunkSize      = dispW * 8
-	serialBytesPerSecond = 48 * 1024
+	serialChunkSize      = dispW * 2
+	serialBytesPerSecond = 32 * 1024
 	serialRegionGap      = 40 * time.Millisecond
+	serialStripRows      = 8
 )
 
 // Limit both the USB write size and the burst rate. WriteFile completion only

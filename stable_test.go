@@ -23,21 +23,49 @@ func TestGlowPatchesCoverChangedPixels(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := stats{When: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
-	for phase := 0; phase < 84; phase++ {
-		next, x, y, w, h := glowPatch(phase)
-		patch := image.Rect(x, y, x+w, y+h)
-		if !patch.In(image.Rect(0, 0, dispW, dispH)) || x%2 != 0 || y%2 != 0 || w%2 != 0 || h%2 != 0 {
-			t.Fatalf("phase %d: invalid patch %v", phase, patch)
+	clean := render(s, glowOff)
+	screen := render(s, glowOff)
+	old := glowOff
+	maxBytes := 0
+	// Exercise every card's corners, crossing the seam, and turning off.
+	for n := 0; n < len(glowFrames)+3; n++ {
+		next := nextGlowPhase(old, n < len(glowFrames)+2)
+		before, after := glowAt(old), glowAt(next)
+		for i, pose := range after {
+			patch := before[i].bounds.Union(pose.bounds)
+			size := 2 * patch.Dx() * patch.Dy()
+			maxBytes = max(maxBytes, size)
+			if !patch.In(clean.Bounds()) || (patch.Min.X|patch.Min.Y|patch.Max.X|patch.Max.Y)&1 != 0 || size > 2048 {
+				t.Fatalf("phase %d, card %d: invalid patch %v (%d bytes)", next, i, patch, size)
+			}
+			draw.Draw(screen, patch, clean, patch.Min, draw.Src)
+			if next != glowOff && len(pose.points) != glowTail {
+				t.Fatalf("phase %d, card %d: missing trail", next, i)
+			}
 		}
-		before, after := render(s, phase), render(s, next)
-		for py := 0; py < dispH; py++ {
-			for px := 0; px < dispW; px++ {
-				if before.RGBAAt(px, py) != after.RGBAAt(px, py) && !image.Pt(px, py).In(patch) {
-					t.Fatalf("phase %d -> %d: changed pixel (%d,%d) outside patch %v", phase, next, px, py, patch)
+		after.paint(screen)
+		want := render(s, next)
+		if !bytes.Equal(screen.Pix, want.Pix) {
+			t.Fatalf("phase %d -> %d left stale pixels", old, next)
+		}
+		if next != glowOff {
+			for card := 0; card < glowCards; card++ {
+				second := after[card+glowCards]
+				halfLap := glowAt((next + len(glowFrames)/2) % len(glowFrames))[card]
+				if second.tint != after[card].tint || second.points[glowTail-1] != halfLap.points[glowTail-1] || !after[card].bounds.Intersect(second.bounds).Empty() {
+					t.Fatalf("phase %d, card %d: highlights are not opposite", next, card)
+				}
+			}
+			for i, pose := range after {
+				head := pose.points[glowTail-4]
+				if clean.RGBAAt(head.X, head.Y) == screen.RGBAAt(head.X, head.Y) {
+					t.Fatalf("phase %d, card %d: head is invisible", next, i)
 				}
 			}
 		}
+		old = next
 	}
+	t.Logf("%d animation steps, maximum %d RGB565 bytes per highlight per step", len(glowFrames), maxBytes)
 }
 
 func TestOpenCodeUpdatesAndPatchBounds(t *testing.T) {
@@ -47,9 +75,9 @@ func TestOpenCodeUpdatesAndPatchBounds(t *testing.T) {
 	base := stats{When: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
 	for _, update := range []stats{
 		{UsageOK: true},
-		{Claude: usageWindows{FiveOK: true}},
+		{ZCode: usageWindows{FiveOK: true}},
 		{Codex: usageWindows{WeekOK: true}},
-		{UsageOK: true, Daily: 100, Weekly: 100, Monthly: 100, Claude: usageWindows{100, 100, true, true}, Codex: usageWindows{100, 100, true, true}},
+		{UsageOK: true, Daily: 100, Weekly: 100, Monthly: 100, ZCode: usageWindows{100, 100, true, true}, Codex: usageWindows{100, 100, true, true}},
 	} {
 		update.When = base.When
 		if pickKey(base, update, 0, 0, 0) != "op" {
@@ -78,7 +106,7 @@ func TestQuotaLabelsFit(t *testing.T) {
 		width int
 	}{
 		{"Д:100%", 10, 59}, {"Н:100%", 10, 59}, {"М:100%", 12, 62},
-		{"К5:100%", 12, 70}, {"КН:100%", 12, 70}, {"G5:100%", 12, 74}, {"GН:100%", 12, 74},
+		{"Z5:100%", 12, 70}, {"ZН:100%", 12, 70}, {"G5:100%", 12, 74}, {"GН:100%", 12, 74},
 	} {
 		if got := fontWidth(tc.size, tc.text); got > tc.width {
 			t.Errorf("label %q width %d exceeds %d", tc.text, got, tc.width)
@@ -119,26 +147,38 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestClaudeUsageFromOAuth(t *testing.T) {
+func TestInstalledZCodeWhenRequested(t *testing.T) {
+	if os.Getenv("TURING_TEST_ZCODE") != "1" {
+		t.Skip("set TURING_TEST_ZCODE=1 to check the configured ZCode plan key")
+	}
+	n, err := readZCodeUsage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("ZCode usage: five-hour=%d%% (available=%t), weekly=%d%% (available=%t)", n.Five, n.FiveOK, n.Week, n.WeekOK)
+}
+
+func TestZCodeUsageFromPlanKey(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("USERPROFILE", dir)
-	if err := os.Mkdir(filepath.Join(dir, ".claude"), 0700); err != nil {
+	cfg := `{"schemaVersion":1,"config":{"providerConfigRules":{"providerRules":[{"providerId":"zai-api","templateId":"zai-api","config":{"access":{"type":"zhipu-coding-plan-api-key","apiKey":"test-key"}}}]}}}`
+	if err := os.WriteFile(filepath.Join(dir, "provider_config.json"), []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cred := `{"claudeAiOauth":{"accessToken":"test-token","expiresAt":4102444800000}}`
-	if err := os.WriteFile(filepath.Join(dir, ".claude", ".credentials.json"), []byte(cred), 0600); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("ZCODE_PROVIDER_CONFIG", filepath.Join(dir, "provider_config.json"))
+	zcodeKeyMu.Lock()
+	zcodePreferredID = ""
+	zcodeKeyMu.Unlock()
 	old := remoteClient
 	t.Cleanup(func() { remoteClient = old })
 	remoteClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.Host != "api.anthropic.com" || req.URL.Path != "/api/oauth/usage" || req.Header.Get("Authorization") != "Bearer test-token" {
-			t.Errorf("unexpected Claude request")
+		if req.URL.Host != "api.z.ai" || req.URL.Path != zcodeQuotaPath || req.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("unexpected ZCode request: %s", req.URL)
 		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"five_hour":{"utilization":37.6},"seven_day":{"utilization":21}}`)), Header: make(http.Header)}, nil
+		body := `{"code":200,"msg":"ok","data":{"limits":[{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":100},{"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":64.4}],"level":"lite"},"success":true}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})}
-	got, err := readClaudeUsage()
-	if err != nil || got != (usageWindows{38, 21, true, true}) {
+	got, err := readZCodeUsage()
+	if err != nil || got != (usageWindows{100, 64, true, true}) {
 		t.Fatalf("got %+v, %v; want both usage windows", got, err)
 	}
 }

@@ -1,8 +1,10 @@
-# Publish only the current Windows build.
+# Distribute signed binaries through GitHub Releases.
 *.exe
-!/Turing35NeonStableV47.exe
 *.log
 neon_preview.png
+Turing35Neon-signing.cer
+*.pfx
+*.p12
 
 # Credentials and local configuration
 .env
@@ -12,6 +14,7 @@ auth.json
 *cookie*.txt
 opencode_url.txt
 opencode_token.txt
+provider_config.json
 
 # Editor, OS and Python helper output
 .idea/

@@ -21,10 +21,10 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Build
-        run: go build -ldflags '-H=windowsgui -s -w' -o "$env:RUNNER_TEMP\Turing35NeonStableV47.exe" .
+        run: go build -trimpath -ldflags '-H=windowsgui -s -w' -o "$env:RUNNER_TEMP\Turing35NeonStableV56.exe" .
       - name: Upload Windows EXE
         uses: actions/upload-artifact@v4
         with:
-          name: Turing35NeonStableV47-windows-amd64
-          path: ${{ runner.temp }}/Turing35NeonStableV47.exe
+          name: Turing35NeonStableV56-windows-amd64
+          path: ${{ runner.temp }}/Turing35NeonStableV56.exe
           if-no-files-found: error

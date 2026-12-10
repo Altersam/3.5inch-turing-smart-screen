@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -35,17 +36,18 @@ var assets embed.FS
 
 const (
 	version      = "Turing35Neon"
-	buildVersion = "V47"
+	buildVersion = "V56"
 	dispW        = 480
 	dispH        = 320
 	baud         = 115200
 )
 
 var (
-	appLog   *log.Logger
-	stopCh   = make(chan struct{})
-	stopOnce sync.Once
-	noGlow   = flag.Bool("no-glow", true, "update stats without animated glow patches")
+	appLog      *log.Logger
+	stopCh      = make(chan struct{})
+	stopOnce    sync.Once
+	glowEnabled atomic.Bool
+	noGlow      = flag.Bool("no-glow", false, "start with frame lighting disabled")
 )
 
 func stopApp() { stopOnce.Do(func() { close(stopCh) }) }
@@ -114,11 +116,7 @@ func findAPIKey() string {
 	if json.Unmarshal(b, &v) != nil {
 		return ""
 	}
-	k := apiKeyRec(v, false)
-	if k != "" {
-		appLog.Printf("OpenCode usage key found")
-	}
-	return k
+	return apiKeyRec(v, false)
 }
 
 var remoteClient = &http.Client{Timeout: 12 * time.Second}
@@ -206,25 +204,12 @@ func readUsage(key string) (int, int, int, error) {
 	}
 	return day, week, month, nil
 }
-func openCodeLoop() {
-	update := func() {
-		key := findAPIKey()
-		if d, w, m, e := readUsage(key); e == nil {
-			writeStats(func(s *stats) { s.Daily, s.Weekly, s.Monthly, s.UsageOK = d, w, m, true })
-		} else {
-			appLog.Printf("OpenCode usage: %v", e)
-		}
-	}
-	update()
-	t := time.NewTicker(5 * time.Minute)
-	defer t.Stop()
-	for {
-		select {
-		case <-stopCh:
-			return
-		case <-t.C:
-			update()
-		}
+func sampleOpenCode() {
+	key := findAPIKey()
+	if d, w, m, e := readUsage(key); e == nil {
+		writeStats(func(s *stats) { s.Daily, s.Weekly, s.Monthly, s.UsageOK = d, w, m, true })
+	} else {
+		logf("usage-opencode", "OpenCode usage: %v", e)
 	}
 }
 
@@ -238,7 +223,7 @@ type stats struct {
 	DiskCUsed, DiskCTotal  int
 	DiskZUsed, DiskZTotal  int
 	Daily, Weekly, Monthly int
-	Claude, Codex          usageWindows
+	ZCode, Codex           usageWindows
 	UsageOK                bool
 	When                   time.Time
 }
@@ -268,8 +253,6 @@ var (
 	procSetCommTimeouts = kernel.NewProc("SetCommTimeouts")
 	procSetupComm       = kernel.NewProc("SetupComm")
 	procPurgeComm       = kernel.NewProc("PurgeComm")
-	procWrite           = kernel.NewProc("WriteFile")
-	procRead            = kernel.NewProc("ReadFile")
 	procGetSystemTimes  = kernel.NewProc("GetSystemTimes")
 	procMemStatus       = kernel.NewProc("GlobalMemoryStatusEx")
 	procDiskFree        = kernel.NewProc("GetDiskFreeSpaceExW")
@@ -293,18 +276,20 @@ func ftU64(f filetime) uint64 { return uint64(f.Hi)<<32 | uint64(f.Lo) }
 const invalidHandle = ^uintptr(0)
 
 type port struct {
-	h             uintptr
-	bytesSent     uint64
-	regionsSent   uint64
-	writeDuration time.Duration
-	nextRegion    time.Time
+	serialIO
+	turzx35        bool
+	sentFrame      bool
+	helloSupported bool
+	nextRegion     time.Time
 }
 
-func openPort(name string) (*port, error) {
+func openPort(d displayEndpoint) (*port, error) {
+	name := d.port
+	turzx35 := strings.EqualFold(d.instance, displayUSBID+`\USB35INCHIPSV2`)
 	path, _ := syscall.UTF16PtrFromString(`\\.\` + name)
-	h, _, e := procCreateFile.Call(uintptr(unsafe.Pointer(path)), 0xC0000000, 0, 0, 3, 0x80, 0)
+	h, _, e := procCreateFile.Call(uintptr(unsafe.Pointer(path)), 0xC0000000, 0, 0, 3, 0x80|syscall.FILE_FLAG_OVERLAPPED, 0)
 	if h == 0 || h == invalidHandle {
-		return nil, fmt.Errorf("open %s: %v", name, e)
+		return nil, fmt.Errorf("open %s: %w", name, e)
 	}
 	fail := func(err error) (*port, error) {
 		procClose.Call(h)
@@ -317,18 +302,23 @@ func openPort(name string) (*port, error) {
 	if r == 0 {
 		return fail(fmt.Errorf("GetCommState: %v", e))
 	}
+	old := cfg
 	cfg.BaudRate = baud
 	cfg.ByteSize = 8
 	cfg.Parity = 0
 	cfg.StopBits = 0
 	cfg.Flags = 1 | (1 << 4) | (1 << 12)
-	r, _, e = procSetCommState.Call(h, uintptr(unsafe.Pointer(&cfg)))
-	if r == 0 {
-		return fail(fmt.Errorf("SetCommState: %v", e))
+	if cfg != old {
+		r, _, e = procSetCommState.Call(h, uintptr(unsafe.Pointer(&cfg)))
+		if r == 0 {
+			return fail(fmt.Errorf("SetCommState: %w", e))
+		}
 	}
-	// Writes are bounded to serialChunkSize; a dead endpoint should not block
-	// every reconnection attempt for a whole minute.
-	t := commTimeouts{ReadIntervalTimeout: 0xFFFFFFFF, ReadTotalTimeoutConstant: 200, WriteTotalTimeoutConstant: 3000}
+	t := commTimeouts{ReadIntervalTimeout: 50, ReadTotalTimeoutConstant: 350, WriteTotalTimeoutConstant: 3000}
+	if turzx35 {
+		// A full payload is one overlapped request with its own deadline.
+		t.WriteTotalTimeoutConstant = 0
+	}
 	r, _, e = procSetCommTimeouts.Call(h, uintptr(unsafe.Pointer(&t)))
 	if r == 0 {
 		return fail(fmt.Errorf("SetCommTimeouts: %v", e))
@@ -337,34 +327,41 @@ func openPort(name string) (*port, error) {
 	if r == 0 {
 		return fail(fmt.Errorf("PurgeComm: %v", e))
 	}
-	time.Sleep(250 * time.Millisecond)
-	return &port{h: h}, nil
-}
-
-func (p *port) close() {
-	if p == nil || p.h == 0 || p.h == invalidHandle {
-		return
+	link, err := newSerialIO(syscall.Handle(h))
+	if err != nil {
+		return fail(err)
 	}
-	procPurgeComm.Call(p.h, 0x000F)
-	procClose.Call(p.h)
-	p.h = 0
-	time.Sleep(700 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
+	return &port{serialIO: link, turzx35: turzx35}, nil
 }
 
 func (p *port) write(buf []byte) error {
+	if p.turzx35 {
+		return p.writeTURZX(buf, 10*time.Millisecond)
+	}
 	w := serialWriter{now: time.Now, wait: waitSerial, write: func(part []byte) (int, error) {
-		var n uint32
-		r, _, e := procWrite.Call(p.h, uintptr(unsafe.Pointer(&part[0])), uintptr(len(part)), uintptr(unsafe.Pointer(&n)), 0)
-		runtime.KeepAlive(part)
-		if r == 0 {
-			return int(n), e
-		}
-		return int(n), nil
+		return p.transfer(part, true, 3*time.Second)
 	}}
-	n, duration, err := w.send(buf)
-	p.bytesSent += uint64(n)
-	p.writeDuration += duration
+	_, _, err := w.send(buf)
 	return err
+}
+
+// TURZX receives one whole command or pixel array per WriteFile.
+func (p *port) writeTURZX(buf []byte, settle time.Duration) error {
+	timeout := 3*time.Second + time.Duration(len(buf))*10*time.Second/baud
+	n, err := p.transfer(buf, true, timeout)
+	if err != nil {
+		return fmt.Errorf("write %d/%d bytes: %w", n, len(buf), err)
+	}
+	if n != len(buf) {
+		return fmt.Errorf("write %d/%d bytes: %w", n, len(buf), io.ErrShortWrite)
+	}
+	// Once a rectangle header has been accepted, finish its pixel payload
+	// even on tray exit. region checks for shutdown before the next header.
+	if settle > 0 {
+		time.Sleep(settle)
+	}
+	return nil
 }
 
 func cmd(x, y, ex, ey, c int) []byte {
@@ -380,30 +377,43 @@ func orientationCommand(orientation, w, h int) []byte {
 	return packet
 }
 
-func (p *port) initScreen() error {
+func (p *port) hello() (bool, error) {
 	if e := p.write([]byte{69, 69, 69, 69, 69, 69}); e != nil {
-		return e
+		return false, e
 	}
 	var reply [6]byte
 	n := 0
 	for n < len(reply) {
-		var got uint32
-		r, _, e := procRead.Call(p.h, uintptr(unsafe.Pointer(&reply[n])), uintptr(len(reply)-n), uintptr(unsafe.Pointer(&got)), 0)
-		if r == 0 {
-			return fmt.Errorf("HELLO read: %w", e)
+		got, e := p.transfer(reply[n:], false, time.Second)
+		if e != nil {
+			return false, fmt.Errorf("HELLO read: %w", e)
 		}
 		if got == 0 {
 			break
 		}
-		n += int(got)
+		n += got
 	}
 	if n == 0 {
 		// Original Rev. A screens do not implement HELLO replies.
-		appLog.Printf("COM HELLO: no reply; using standard Rev. A protocol")
+		return false, nil
 	} else if n == len(reply) && (reply == [6]byte{1, 1, 1, 1, 1, 1}) {
-		appLog.Printf("COM HELLO: USBMonitor 3.5 acknowledged")
+		return true, nil
 	} else {
-		return fmt.Errorf("unexpected HELLO reply: %x", reply[:n])
+		return false, fmt.Errorf("unexpected HELLO reply: %x", reply[:n])
+	}
+}
+
+func (p *port) initScreen() error {
+	if p.turzx35 {
+		if err := p.write(cmd(0, 0, 0, 0, 255)); err != nil {
+			return fmt.Errorf("TURZX connection check: %w", err)
+		}
+	} else {
+		ack, err := p.hello()
+		if err != nil {
+			return err
+		}
+		p.helloSupported = ack
 	}
 	time.Sleep(120 * time.Millisecond)
 	orient := orientationCommand(2, dispW, dispH)
@@ -411,7 +421,8 @@ func (p *port) initScreen() error {
 		return e
 	}
 	time.Sleep(180 * time.Millisecond)
-	if e := p.write(cmd(0, 0, 0, 0, 102)); e != nil {
+	const screenOn = 109
+	if e := p.write(cmd(0, 0, 0, 0, screenOn)); e != nil {
 		return e
 	}
 	time.Sleep(400 * time.Millisecond)
@@ -419,14 +430,28 @@ func (p *port) initScreen() error {
 }
 
 func (p *port) region(img *image.RGBA, x, y, w, h int) error {
-	if err := waitSerial(time.Until(p.nextRegion)); err != nil {
-		return err
+	rows := serialStripRows
+	write, gap := p.write, serialRegionGap
+	if p.turzx35 {
+		rows = h // One rectangle header followed by one RGB565 buffer.
+		if w*h*2 <= 2048 {
+			// Keep command and pixels ordered on the single COM writer. The
+			// frame clock paces small updates; large transfers keep their gap.
+			write = func(buf []byte) error {
+				return p.writeTURZX(buf, 0)
+			}
+			gap = 0
+		}
 	}
-	if err := sendRegion(p.write, img, x, y, w, h); err != nil {
-		return err
+	for row := 0; row < h; row += rows {
+		if err := waitSerial(time.Until(p.nextRegion)); err != nil {
+			return err
+		}
+		if err := sendRegion(write, img, x, y+row, w, min(h-row, rows)); err != nil {
+			return fmt.Errorf("region y=%d: %w", y+row, err)
+		}
+		p.nextRegion = time.Now().Add(gap)
 	}
-	p.nextRegion = time.Now().Add(serialRegionGap)
-	p.regionsSent++
 	return nil
 }
 
@@ -475,31 +500,11 @@ func sendRegion(write func([]byte) error, img *image.RGBA, x, y, w, h int) error
 }
 
 func (p *port) frame(img *image.RGBA) error {
-	return p.region(img, 0, 0, dispW, dispH)
-}
-
-func findCom() string {
-	if p := strings.TrimSpace(os.Getenv("TURING_COM")); len(p) >= 4 {
-		return strings.ToUpper(p)
+	err := p.region(img, 0, 0, dispW, dispH)
+	if err == nil {
+		p.sentFrame = true
 	}
-	ps := `$z=Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue|Where-Object {$_.Name -match '\(COM\d+\)' -and $_.PNPDeviceID -match 'VID_1A86&PID_5722'}|Select-Object -First 1 -ExpandProperty Name;if($z){$z}`
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	c := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps)
-	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	o, _ := c.Output()
-	up := strings.ToUpper(string(o))
-	if i := strings.Index(up, "COM"); i >= 0 {
-		s := up[i:]
-		n := 3
-		for n < len(s) && s[n] >= '0' && s[n] <= '9' {
-			n++
-		}
-		if n > 3 {
-			return s[:n]
-		}
-	}
-	return "COM5"
+	return err
 }
 
 type glyph struct {
@@ -689,84 +694,6 @@ func diskText(u, t int) string {
 	return fmt.Sprintf("%d/%dG", u, t)
 }
 
-func neonStep(n int) int {
-	p := n % 28
-	if p > 14 {
-		p = 28 - p
-	}
-	return 122 + 12*p
-}
-func lineGlint(im *image.RGBA, y, phase int, c color.RGBA) {
-	start := neonStep(phase)
-	for k := 0; k < 28; k++ {
-		dist := k - 14
-		if dist < 0 {
-			dist = -dist
-		}
-		a := uint8(48 + (14-dist)*12)
-		for _, dy := range []int{-2, -1, 1, 2} {
-			glow := a / 3
-			if dy == -2 || dy == 2 {
-				glow /= 2
-			}
-			blendDot(im, start+k, y+dy, c, glow)
-		}
-		col := c
-		if dist < 5 {
-			col = txtWhite
-		}
-		blendDot(im, start+k, y, col, a)
-	}
-}
-func bottomGlow(im *image.RGBA, phase int) {
-	for i := 0; i < 3; i++ {
-		x := 340 + (phase*3+i*7)%17
-		y := 286 + (phase*2+i*6)%11
-		c := txtPink
-		if i == 1 {
-			c = txtCyan
-		} else if i == 2 {
-			c = rgb(188, 112, 255)
-		}
-		for dy := -5; dy <= 5; dy++ {
-			for dx := -5; dx <= 5; dx++ {
-				d := dx*dx + dy*dy
-				if d < 25 {
-					blendDot(im, x+dx, y+dy, c, uint8((25-d)*5))
-				}
-			}
-		}
-		blendDot(im, x, y, txtWhite, 130)
-	}
-}
-func glowPatch(phase int) (int, int, int, int, int) {
-	old := phase
-	phase++
-	if phase >= 84 {
-		phase = 0
-	}
-	switch phase % 3 {
-	case 1, 2:
-		oldStep, newStep, y := (old+2)/3, (phase+2)/3, 6
-		if phase%3 == 2 {
-			oldStep, newStep, y = (old+1)/3, (phase+1)/3, 52
-		}
-		x0, x1 := neonStep(oldStep), neonStep(newStep)
-		if x1 < x0 {
-			x0, x1 = x1, x0
-		}
-		x0 &^= 1
-		w := x1 - x0 + 28
-		if x0+w > dispW {
-			w = dispW - x0
-		}
-		w &^= 1
-		return phase, x0, y, w, 6
-	default:
-		return phase, 334, 280, 28, 22
-	}
-}
-
 func quotaLabel(prefix string, value int, valid bool) string {
 	if !valid {
 		return prefix + ":--"
@@ -775,6 +702,12 @@ func quotaLabel(prefix string, value int, valid bool) string {
 }
 
 func render(m stats, phase int) *image.RGBA {
+	out := renderStats(m)
+	glowAt(phase).paint(out)
+	return out
+}
+
+func renderStats(m stats) *image.RGBA {
 	out := image.NewRGBA(image.Rect(0, 0, dispW, dispH))
 	copy(out.Pix, baseImage.Pix)
 	centerText(out, 26, 111, 370, 14, dateText(m.When), txtWhite)
@@ -783,12 +716,12 @@ func render(m stats, phase int) *image.RGBA {
 		centerText(out, 10, 108, 167, 73, fmt.Sprintf("Н:%d%%", m.Weekly), txtPink)
 		centerText(out, 12, 167, 229, 67, fmt.Sprintf("М:%d%%", m.Monthly), txtYellow)
 	}
-	centerText(out, 12, 229, 299, 58, quotaLabel("К5", m.Claude.Five, m.Claude.FiveOK), txtOrange)
-	centerText(out, 12, 229, 299, 73, quotaLabel("КН", m.Claude.Week, m.Claude.WeekOK), txtOrange)
+	centerText(out, 12, 229, 299, 58, quotaLabel("Z5", m.ZCode.Five, m.ZCode.FiveOK), txtOrange)
+	centerText(out, 12, 229, 299, 73, quotaLabel("ZН", m.ZCode.Week, m.ZCode.WeekOK), txtOrange)
 	centerText(out, 12, 299, 373, 58, quotaLabel("G5", m.Codex.Five, m.Codex.FiveOK), txtWhite)
 	centerText(out, 12, 299, 373, 73, quotaLabel("GН", m.Codex.Week, m.Codex.WeekOK), txtWhite)
 	bar(out, 169, 94, 58, 2, float64(m.Monthly), txtYellow, rgb(45, 32, 55))
-	bar(out, 232, 94, 64, 2, float64(m.Claude.Five), txtOrange, rgb(50, 29, 45))
+	bar(out, 232, 94, 64, 2, float64(m.ZCode.Five), txtOrange, rgb(50, 29, 45))
 	bar(out, 302, 94, 68, 2, float64(m.Codex.Five), txtWhite, rgb(39, 32, 52))
 	textAt(out, 14, 348, 112, "RAM", txtWhite)
 	for x := 323; x <= 337; x++ {
@@ -835,9 +768,6 @@ func render(m stats, phase int) *image.RGBA {
 	if m.DiskZTotal > 0 {
 		bar(out, 186, 264, 139, 5, 100*float64(m.DiskZUsed)/float64(m.DiskZTotal), txtYellow, rgb(61, 44, 111))
 	}
-	lineGlint(out, 8, (phase+2)/3, txtPink)
-	lineGlint(out, 55, (phase+1)/3, txtCyan)
-	bottomGlow(out, phase/3)
 	return out
 }
 
@@ -889,7 +819,7 @@ func keyValue(s stats, k string) string {
 	case "clock":
 		return dateText(s.When)
 	case "op":
-		return fmt.Sprintf("%d/%d/%d/%t/%v/%v", s.Daily, s.Weekly, s.Monthly, s.UsageOK, s.Claude, s.Codex)
+		return fmt.Sprintf("%d/%d/%d/%t/%v/%v", s.Daily, s.Weekly, s.Monthly, s.UsageOK, s.ZCode, s.Codex)
 	}
 	return ""
 }
@@ -936,6 +866,30 @@ func pickKey(shown, now stats, fastN, fastStart, slowStart int) string {
 func changedRects(before, after *image.RGBA) []image.Rectangle {
 	const mergeGap = 8
 	var rects []image.Rectangle
+	// A percentage and its progress bar often share x coordinates but are
+	// separated by several lines of static artwork.
+	band := -1
+	for y := 0; y <= dispH; y += 2 {
+		if y < dispH {
+			off := before.PixOffset(0, y)
+			end := off + 2*before.Stride
+			if !bytes.Equal(before.Pix[off:end], after.Pix[off:end]) {
+				if band < 0 {
+					band = y
+				}
+				continue
+			}
+		}
+		if band >= 0 {
+			rects = append(rects, changedBandRects(before, after, band, y, mergeGap)...)
+			band = -1
+		}
+	}
+	return rects
+}
+
+func changedBandRects(before, after *image.RGBA, top, bottom, mergeGap int) []image.Rectangle {
+	var rects []image.Rectangle
 	start, end, minY, maxY := -1, -1, dispH, -1
 	flush := func() {
 		if start >= 0 {
@@ -945,7 +899,7 @@ func changedRects(before, after *image.RGBA) []image.Rectangle {
 	}
 	for x := 0; x < dispW; x += 2 {
 		colMin, colMax := dispH, -1
-		for y := 0; y < dispH; y++ {
+		for y := top; y < bottom; y++ {
 			for dx := 0; dx < 2; dx++ {
 				if before.RGBAAt(x+dx, y) != after.RGBAAt(x+dx, y) {
 					if y < colMin {
@@ -1008,7 +962,7 @@ func applyKey(shown *stats, now stats, k string) {
 	case "op":
 		shown.Daily, shown.Weekly, shown.Monthly = now.Daily, now.Weekly, now.Monthly
 		shown.UsageOK = now.UsageOK
-		shown.Claude, shown.Codex = now.Claude, now.Codex
+		shown.ZCode, shown.Codex = now.ZCode, now.Codex
 	}
 }
 
@@ -1135,263 +1089,52 @@ func sampleCPUExtra() (int, float64, float64) {
 	return ti, freq, pow
 }
 
-func sensorLoop() {
-	sampleCPU()
-	tool := nvidia()
-	tFast := time.NewTicker(500 * time.Millisecond)
-	tGPU := time.NewTicker(2 * time.Second)
-	tExtra := time.NewTicker(12 * time.Second)
-	tDisk := time.NewTicker(25 * time.Second)
-	defer tFast.Stop()
-	defer tGPU.Stop()
-	defer tExtra.Stop()
-	defer tDisk.Stop()
-	go func() {
-		if u, tp, used, total, pow := sampleGPU(tool); u >= 0 {
-			writeStats(func(s *stats) {
-				s.GPU = u
-				if tp > 0 {
-					s.GPUTemp = tp
-				}
-				s.VRAMUsed, s.VRAMTotal, s.GPUPower = used, total, pow
-			})
-		}
-		if ti, freq, pow := sampleCPUExtra(); ti > 0 || freq > 0 {
-			writeStats(func(s *stats) {
-				if ti > 0 {
-					s.CPUTemp = ti
-				}
-				if freq > 0 {
-					s.CPUFreq = freq
-				}
-				if pow > 0 {
-					s.CPUPower = pow
-				}
-			})
-		}
-		cu, ct := sampleDisk(`C:\`)
-		zu, zt := sampleDisk(`Z:\`)
-		writeStats(func(s *stats) {
-			s.DiskCUsed, s.DiskCTotal, s.DiskZUsed, s.DiskZTotal = cu, ct, zu, zt
-		})
-	}()
-	for {
-		select {
-		case <-stopCh:
-			return
-		case <-tFast.C:
-			cpu := sampleCPU()
-			ram, used, total := sampleRAM()
-			writeStats(func(s *stats) {
-				s.CPU, s.RAM, s.RAMUsed, s.RAMTotal, s.When = cpu, ram, used, total, time.Now()
-			})
-		case <-tGPU.C:
-			if u, tp, used, total, pow := sampleGPU(tool); u >= 0 {
-				writeStats(func(s *stats) {
-					s.GPU = u
-					if tp > 0 {
-						s.GPUTemp = tp
-					}
-					s.VRAMUsed, s.VRAMTotal, s.GPUPower = used, total, pow
-				})
-			}
-		case <-tExtra.C:
-			if ti, freq, pow := sampleCPUExtra(); ti > 0 || freq > 0 {
-				writeStats(func(s *stats) {
-					if ti > 0 {
-						s.CPUTemp = ti
-					}
-					if freq > 0 {
-						s.CPUFreq = freq
-					}
-					if pow > 0 {
-						s.CPUPower = pow
-					}
-				})
-			}
-		case <-tDisk.C:
-			cu, ct := sampleDisk(`C:\`)
-			zu, zt := sampleDisk(`Z:\`)
-			writeStats(func(s *stats) {
-				s.DiskCUsed, s.DiskCTotal, s.DiskZUsed, s.DiskZTotal = cu, ct, zu, zt
-			})
-		}
-	}
+func sampleFastStats() {
+	cpu := sampleCPU()
+	ram, used, total := sampleRAM()
+	writeStats(func(s *stats) {
+		s.CPU, s.RAM, s.RAMUsed, s.RAMTotal, s.When = cpu, ram, used, total, time.Now()
+	})
 }
 
-func serialLoop() {
-	name := findCom()
-	appLog.Printf("COM selected=%s baud=%d", name, baud)
-	fails := 0
-	needsRecovery := false
-	var recoveryAt time.Time
-	for {
-		select {
-		case <-stopCh:
-			return
-		default:
-		}
-		if fails > 0 {
-			name = findCom()
-		}
-		if needsRecovery && fails >= 2 && time.Since(recoveryAt) >= 5*time.Minute {
-			recoveryAt = time.Now()
-			if err := restartDisplayDevice(name); err != nil {
-				appLog.Printf("COM USB recovery: %v; if writes still fail, reconnect the screen USB cable", err)
-			} else {
-				appLog.Printf("COM USB device restarted; waiting for enumeration")
-				if waitSerial(5*time.Second) != nil {
-					return
-				}
-				name = findCom()
-			}
-		}
-		p, e := openPort(name)
-		if e != nil {
-			fails++
-			wait := 20 * time.Second
-			if fails >= 2 {
-				wait = 90 * time.Second
-			}
-			appLog.Printf("COM open: %v; retry in %s", e, wait)
-			select {
-			case <-stopCh:
-				return
-			case <-time.After(wait):
-			}
-			continue
-		}
-		appLog.Printf("COM opened=%s; checking screen", name)
-		if e := p.initScreen(); e != nil {
-			appLog.Printf("COM init: %v", e)
-			needsRecovery = true
-			fails++
-			p.close()
-			select {
-			case <-stopCh:
-				return
-			case <-time.After(10 * time.Second):
-			}
-			continue
-		}
-		s := readStats()
-		s.When = time.Now()
-		phase := 0
-		img := render(s, phase)
-		if e := p.frame(img); e != nil {
-			appLog.Printf("COM frame: %v", e)
-			needsRecovery = true
-			fails++
-			p.close()
-			select {
-			case <-stopCh:
-				return
-			case <-time.After(60 * time.Second):
-			}
-			continue
-		}
-		appLog.Printf("COM frame done; bytes=%d write_time=%s; chunk=%d rate_limit=%dB/s region_gap=%s no_glow=%t; stat updates enabled", p.bytesSent, p.writeDuration, serialChunkSize, serialBytesPerSecond, serialRegionGap, *noGlow)
-		fails = 0
-		needsRecovery = false
-		shown := s
-		fastN := 0
-		fastStart, slowStart := 0, 0
-		var lastGlow time.Time
-		reportAt := time.Now()
-		reportBytes, reportRegions, reportWrite := p.bytesSent, p.regionsSent, p.writeDuration
-		tick := time.NewTicker(50 * time.Millisecond)
-	inner:
-		for {
-			select {
-			case <-stopCh:
-				tick.Stop()
-				p.close()
-				return
-			case <-tick.C:
-			}
-			now := readStats()
-			now.When = time.Now()
-			if time.Since(reportAt) >= time.Minute {
-				appLog.Printf("COM activity interval=%s bytes=%d regions=%d write_time=%s", time.Since(reportAt).Round(time.Millisecond), p.bytesSent-reportBytes, p.regionsSent-reportRegions, p.writeDuration-reportWrite)
-				reportAt = time.Now()
-				reportBytes, reportRegions, reportWrite = p.bytesSent, p.regionsSent, p.writeDuration
-			}
-			k := pickKey(shown, now, fastN, fastStart, slowStart)
-			nextPhase := phase
-			nextShown := shown
-			var rects []image.Rectangle
-			if k == "" {
-				if *noGlow {
-					continue
-				}
-				if time.Since(lastGlow) < 150*time.Millisecond {
-					continue
-				}
-				var x, y, w, h int
-				nextPhase, x, y, w, h = glowPatch(phase)
-				rects = []image.Rectangle{image.Rect(x, y, x+w, y+h)}
-				k = "glow"
-			} else {
-				applyKey(&nextShown, now, k)
-				before := render(shown, phase)
-				after := render(nextShown, phase)
-				rects = changedRects(before, after)
-			}
-			img = render(nextShown, nextPhase)
-			if e := p.updateRects(img, rects); e != nil {
-				appLog.Printf("COM patch %s: %v; sent_bytes=%d sent_regions=%d; closing and reconnecting after 30s", k, e, p.bytesSent, p.regionsSent)
-				needsRecovery = true
-				fails++
-				tick.Stop()
-				p.close()
-				select {
-				case <-stopCh:
-					return
-				case <-time.After(30 * time.Second):
-				}
-				break inner
-			}
-			phase = nextPhase
-			if k == "glow" {
-				lastGlow = time.Now()
-				continue
-			}
-			if k == "cpu" || k == "gpu" || k == "ram" {
-				fastN++
-				fastStart = nextKeyIndex(fastKeys, k)
-			} else {
-				fastN = 0
-				slowStart = nextKeyIndex(slowKeys, k)
-			}
-			shown = nextShown
-		}
-	}
-}
-
-func killOld() {
-	self, _ := os.Executable()
-	self = filepath.Base(self)
-	for _, n := range []string{
-		"Turing35PC.exe", "Turing35NeonStableV39.exe", "Turing35NeonStableV40.exe", "Turing35NeonStableV41.exe", "Turing35NeonStableV42.exe", "Turing35NeonStableV43.exe", "Turing35NeonStableV44.exe", "Turing35NeonStableV45.exe", "Turing35NeonStableV46.exe",
-		"Turing35NeonStableV38.exe", "Turing35NeonStableV38_temp.exe",
-	} {
-		if strings.EqualFold(n, self) {
-			continue
-		}
-		c := exec.Command("taskkill", "/F", "/IM", n)
-		c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		_ = c.Run()
-	}
-}
-
-func setAutostart() {
-	exe, e := os.Executable()
-	if e != nil {
+func sampleGPUOnce(tool string) {
+	u, tp, used, total, pow := sampleGPU(tool)
+	if u < 0 {
 		return
 	}
-	c := exec.Command("reg.exe", "add", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", "Turing35Neon", "/t", "REG_SZ", "/d", `"`+exe+`"`, "/f")
-	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = c.Run()
+	writeStats(func(s *stats) {
+		s.GPU = u
+		if tp > 0 {
+			s.GPUTemp = tp
+		}
+		s.VRAMUsed, s.VRAMTotal, s.GPUPower = used, total, pow
+	})
+}
+
+func sampleCPUExtraOnce() {
+	ti, freq, pow := sampleCPUExtra()
+	if ti <= 0 && freq <= 0 {
+		return
+	}
+	writeStats(func(s *stats) {
+		if ti > 0 {
+			s.CPUTemp = ti
+		}
+		if freq > 0 {
+			s.CPUFreq = freq
+		}
+		if pow > 0 {
+			s.CPUPower = pow
+		}
+	})
+}
+
+func sampleDisksOnce() {
+	cu, ct := sampleDisk(`C:\`)
+	zu, zt := sampleDisk(`Z:\`)
+	writeStats(func(s *stats) {
+		s.DiskCUsed, s.DiskCTotal, s.DiskZUsed, s.DiskZTotal = cu, ct, zu, zt
+	})
 }
 
 var user32 = syscall.NewLazyDLL("user32.dll")
@@ -1481,6 +1224,12 @@ func trayWndProc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 		if uint32(l) == 0x0205 {
 			menu, _, _ := pCreatePopup.Call()
 			if menu != 0 {
+				var checked uintptr
+				if glowEnabled.Load() {
+					checked = 0x0008 // MF_CHECKED
+				}
+				pAppendMenu.Call(menu, checked, 1003, uintptr(unsafe.Pointer(ptr16("Подсветка рамок"))))
+				pAppendMenu.Call(menu, 0, 1001, uintptr(unsafe.Pointer(ptr16("Переподключить дисплей"))))
 				pAppendMenu.Call(menu, 0, 1002, uintptr(unsafe.Pointer(ptr16("Выход"))))
 				var pt winPoint
 				pGetCursor.Call(uintptr(unsafe.Pointer(&pt)))
@@ -1491,6 +1240,17 @@ func trayWndProc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 			return 0
 		}
 	case 0x0111:
+		if uint32(w&0xffff) == 1003 {
+			glowEnabled.Store(!glowEnabled.Load())
+			return 0
+		}
+		if uint32(w&0xffff) == 1001 {
+			select {
+			case reconnectDisplay <- struct{}{}:
+			default:
+			}
+			return 0
+		}
 		if uint32(w&0xffff) == 1002 {
 			stopApp()
 			pPostQuit.Call(0)
@@ -1515,9 +1275,11 @@ func runTray() {
 	dir := filepath.Join(os.Getenv("LOCALAPPDATA"), version)
 	_ = os.MkdirAll(dir, 0755)
 	iconFile := filepath.Join(dir, "tray.ico")
-	if e := os.WriteFile(iconFile, icon, 0644); e != nil {
-		appLog.Printf("tray write: %v", e)
-		return
+	if st, err := os.Stat(iconFile); err != nil || st.Size() != int64(len(icon)) {
+		if e := os.WriteFile(iconFile, icon, 0644); e != nil {
+			appLog.Printf("tray write: %v", e)
+			return
+		}
 	}
 	hmod, _, _ := pGetModule.Call(0)
 	name := ptr16("Turing35NeonTray")
@@ -1546,7 +1308,7 @@ func runTray() {
 	nd.UFlags = 1 | 2 | 4
 	nd.UCallbackMessage = trayMessage
 	nd.HIcon = hicon
-	put16(nd.SzTip[:], "Turing 3.5 Neon")
+	put16(nd.SzTip[:], "Turing 3.5 Neon "+buildVersion)
 	pShellNotify.Call(0, uintptr(unsafe.Pointer(&nd)))
 	var m winMsg
 	for {
@@ -1561,28 +1323,45 @@ func runTray() {
 }
 
 func openLog() {
-	p := filepath.Join(exeDir(), "app_neon.log")
-	f, e := openHourlyLog(p, time.Now)
+	dir := filepath.Join(os.Getenv("LOCALAPPDATA"), version)
+	if os.Getenv("LOCALAPPDATA") == "" {
+		dir = exeDir()
+	}
+	if e := os.MkdirAll(dir, 0755); e != nil {
+		dir = exeDir()
+	}
+	p := filepath.Join(dir, "app_neon.log")
+	f, e := openBoundedLog(p)
 	if e != nil {
 		appLog = log.New(os.Stderr, "", log.Ltime)
 		return
 	}
 	appLog = log.New(f, "", log.Ldate|log.Ltime|log.Lmicroseconds)
-	go resetLogHourly(f)
 }
 
 func main() {
 	preview := flag.Bool("preview", false, "render a preview without opening the display")
 	flag.Parse()
-	openLog()
-	appLog.Printf("%s %s start", version, buildVersion)
+	glowEnabled.Store(!*noGlow)
+	appLog = log.New(os.Stderr, "", log.Ltime)
+	if !*preview {
+		if !acquireSingleInstance() {
+			return
+		}
+		openLog()
+		appLog.Printf("%s %s start", version, buildVersion)
+	}
 	if e := loadGraphics(); e != nil {
 		appLog.Printf("graphics: %v", e)
 		return
 	}
 	if *preview {
-		s := stats{CPU: 42, GPU: 7, RAM: 51, CPUTemp: 54, GPUTemp: 48, CPUFreq: 4.2, CPUPower: 65, GPUPower: 40, VRAMUsed: 3.2, VRAMTotal: 16, RAMUsed: 16.2, RAMTotal: 32, DiskCUsed: 740, DiskCTotal: 931, DiskZUsed: 819, DiskZTotal: 953, Daily: 5, Weekly: 42, Monthly: 100, Claude: usageWindows{37, 20, true, true}, Codex: usageWindows{76, 59, true, true}, UsageOK: true, When: time.Now()}
-		im := render(s, 0)
+		s := stats{CPU: 42, GPU: 7, RAM: 51, CPUTemp: 54, GPUTemp: 48, CPUFreq: 4.2, CPUPower: 65, GPUPower: 40, VRAMUsed: 3.2, VRAMTotal: 16, RAMUsed: 16.2, RAMTotal: 32, DiskCUsed: 740, DiskCTotal: 931, DiskZUsed: 819, DiskZTotal: 953, Daily: 5, Weekly: 42, Monthly: 100, ZCode: usageWindows{37, 20, true, true}, Codex: usageWindows{76, 59, true, true}, UsageOK: true, When: time.Now()}
+		phase := glowOff
+		if glowEnabled.Load() {
+			phase = 12
+		}
+		im := render(s, phase)
 		f, e := os.Create(filepath.Join(exeDir(), "neon_preview.png"))
 		if e == nil {
 			_ = png.Encode(f, im)
@@ -1591,15 +1370,26 @@ func main() {
 		appLog.Printf("preview %v", e)
 		return
 	}
-	killOld()
-	time.Sleep(1200 * time.Millisecond)
-	setAutostart()
-	go sensorLoop()
-	go openCodeLoop()
-	go providerUsageLoop("Claude", readClaudeUsage, func(s *stats, n usageWindows) { s.Claude = n })
+	ensureAutostart()
+	tool := nvidia()
+	go displayOnline.sample(500*time.Millisecond, sampleFastStats)
+	go displayOnline.sample(3*time.Second, func() { sampleGPUOnce(tool) })
+	go displayOnline.sample(30*time.Second, sampleCPUExtraOnce)
+	go displayOnline.sample(time.Minute, sampleDisksOnce)
+	go displayOnline.sample(5*time.Minute, sampleOpenCode)
+	go providerUsageLoop("ZCode", readZCodeUsage, func(s *stats, n usageWindows) { s.ZCode = n })
 	go providerUsageLoop("Codex", readCodexUsage, func(s *stats, n usageWindows) { s.Codex = n })
-	go serialLoop()
+	displayStopped := make(chan struct{})
+	go func() {
+		defer close(displayStopped)
+		serialLoop()
+	}()
 	runTray()
+	appLog.Print("tray closed; stopping")
 	stopApp()
-	time.Sleep(400 * time.Millisecond)
+	select {
+	case <-displayStopped:
+	case <-time.After(4 * time.Second):
+		appLog.Print("display shutdown timed out")
+	}
 }

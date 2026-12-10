@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,63 +17,6 @@ import (
 type usageWindows struct {
 	Five, Week     int
 	FiveOK, WeekOK bool
-}
-
-// Claude Code's local OAuth usage endpoint is not a public API and may change.
-// Read only the current access token; credential refresh remains Claude Code's job.
-func readClaudeUsage() (usageWindows, error) {
-	b, err := os.ReadFile(filepath.Join(home(), ".claude", ".credentials.json"))
-	if err != nil {
-		return usageWindows{}, errors.New("Claude Code credentials unavailable")
-	}
-	var creds struct {
-		OAuth struct {
-			AccessToken string `json:"accessToken"`
-			ExpiresAt   int64  `json:"expiresAt"`
-		} `json:"claudeAiOauth"`
-	}
-	if json.Unmarshal(b, &creds) != nil || creds.OAuth.AccessToken == "" {
-		return usageWindows{}, errors.New("Claude Code OAuth login required")
-	}
-	if creds.OAuth.ExpiresAt > 0 && creds.OAuth.ExpiresAt <= time.Now().UnixMilli() {
-		return usageWindows{}, errors.New("Claude Code login expired; sign in again")
-	}
-	req, err := http.NewRequest("GET", "https://api.anthropic.com/api/oauth/usage", nil)
-	if err != nil {
-		return usageWindows{}, err
-	}
-	req.Header.Set("Authorization", "Bearer "+creds.OAuth.AccessToken)
-	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-	req.Header.Set("Accept", "application/json")
-	resp, err := remoteClient.Do(req)
-	if err != nil {
-		return usageWindows{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return usageWindows{}, fmt.Errorf("Claude usage HTTP=%d", resp.StatusCode)
-	}
-	type claudeWindow struct {
-		Utilization *float64 `json:"utilization"`
-	}
-	var payload struct {
-		FiveHour *claudeWindow `json:"five_hour"`
-		SevenDay *claudeWindow `json:"seven_day"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
-		return usageWindows{}, errors.New("invalid Claude usage response")
-	}
-	var result usageWindows
-	if payload.FiveHour != nil && payload.FiveHour.Utilization != nil {
-		result.Five, result.FiveOK = usagePercent(*payload.FiveHour.Utilization), true
-	}
-	if payload.SevenDay != nil && payload.SevenDay.Utilization != nil {
-		result.Week, result.WeekOK = usagePercent(*payload.SevenDay.Utilization), true
-	}
-	if !result.FiveOK && !result.WeekOK {
-		return usageWindows{}, errors.New("Claude usage windows unavailable")
-	}
-	return result, nil
 }
 
 func usagePercent(n float64) int {
@@ -227,19 +168,9 @@ func providerUsageLoop(name string, read func() (usageWindows, error), set func(
 	update := func() {
 		value, err := read()
 		if err != nil {
-			appLog.Printf("%s usage: %v", name, err)
+			logf("usage-"+name, "%s usage: %v", name, err)
 		}
 		writeStats(func(s *stats) { set(s, value) })
 	}
-	update()
-	t := time.NewTicker(5 * time.Minute)
-	defer t.Stop()
-	for {
-		select {
-		case <-stopCh:
-			return
-		case <-t.C:
-			update()
-		}
-	}
+	displayOnline.sample(5*time.Minute, update)
 }
